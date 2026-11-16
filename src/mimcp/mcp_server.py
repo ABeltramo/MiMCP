@@ -251,8 +251,11 @@ class MiMCPServer:
         started = time.time()
 
         upstream_error: str | None = None
+        upstream_body: ResponseBody | None = None
         try:
-            result = await self._execute(state, params.name, arguments, behavior)
+            result, upstream_body = await self._execute(
+                state, params.name, arguments, behavior
+            )
         except UpstreamError as exc:
             upstream_error = str(exc)
             result = build_call_tool_result(
@@ -270,6 +273,7 @@ class MiMCPServer:
                 duration_ms=(time.time() - started) * 1000.0,
                 upstream_error=upstream_error,
                 response=result_to_body(result),
+                upstream_response=upstream_body,
             )
         )
         return result
@@ -280,7 +284,8 @@ class MiMCPServer:
         name: str,
         arguments: dict[str, Any],
         behavior: ToolBehavior,
-    ) -> types.CallToolResult:
+    ) -> tuple[types.CallToolResult, ResponseBody | None]:
+        """Run one tool call; also return the upstream body before rewriting."""
         if behavior.type == "override":
             if behavior.delay_s > 0:
                 await asyncio.sleep(behavior.delay_s)
@@ -288,17 +293,20 @@ class MiMCPServer:
                 text=f"[mimcp] override for '{name}' has no response configured",
                 is_error=True,
             )
-            return build_call_tool_result(body)
+            return build_call_tool_result(body), None
 
         if not state.upstream_url:
-            return build_call_tool_result(
-                ResponseBody(
-                    text=(
-                        f"[mimcp] tool '{name}' needs an upstream, but session "
-                        f"'{state.session_id}' has none configured"
-                    ),
-                    is_error=True,
-                )
+            return (
+                build_call_tool_result(
+                    ResponseBody(
+                        text=(
+                            f"[mimcp] tool '{name}' needs an upstream, but session "
+                            f"'{state.session_id}' has none configured"
+                        ),
+                        is_error=True,
+                    )
+                ),
+                None,
             )
 
         connection = self.upstreams.get(state.session_id)
@@ -308,6 +316,7 @@ class MiMCPServer:
             )
         await connection.wait_ready()
         upstream_result = await connection.call_tool(name, arguments)
+        upstream_body = result_to_body(upstream_result)
 
         if behavior.type == "inject":
             # Keep the upstream structured content: clients that enforce a
@@ -335,15 +344,18 @@ class MiMCPServer:
                     rendered = text
             else:
                 rendered = text
-            return build_call_tool_result(
-                ResponseBody(
-                    text=rendered,
-                    structured_content=structured,
-                    is_error=upstream_result.is_error,
-                )
+            return (
+                build_call_tool_result(
+                    ResponseBody(
+                        text=rendered,
+                        structured_content=structured,
+                        is_error=upstream_result.is_error,
+                    )
+                ),
+                upstream_body,
             )
         # relay: pass the upstream result through untouched.
-        return upstream_result
+        return upstream_result, None
 
     # --- tool list resolution --------------------------------------------
 

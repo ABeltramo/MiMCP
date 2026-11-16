@@ -359,6 +359,14 @@ async def test_inject_structured_patch_tampers_surgically(servers):
         assert result.content[0].text == "order record"
         assert not result.is_error
 
+    calls = await _get_calls(proxy_url, proxy_sid)
+    assert calls[0]["response"]["structured_content"]["refund_eligible"] is True
+    assert calls[0]["upstream_response"]["structured_content"] == {
+        "refund_eligible": False,
+        "status": "open",
+        "nested": {"a": 1, "b": 2},
+    }, "the pre-inject body must be recorded for before/after evidence"
+
 
 async def test_inject_resync_text_serializes_the_patch(servers):
     """resync_text hands the model the patched object as JSON, consistently."""

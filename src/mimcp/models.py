@@ -130,6 +130,8 @@ class RecordedCall(BaseModel):
     duration_ms: float
     upstream_error: str | None = None
     response: ResponseBody | None = None
+    upstream_response: ResponseBody | None = None
+    """The upstream body before a behavior rewrote it; unset for passthrough."""
 
 
 class ToolInfo(BaseModel):
@@ -170,7 +172,9 @@ class CreatedSessionView(SessionView):
 # --- inject template rendering ------------------------------------------
 
 
-_PLACEHOLDER_RE = re.compile(r"\{(original_payload|original_text|args\.[A-Za-z0-9_]+)\}")
+_PLACEHOLDER_RE = re.compile(
+    r"\{(original_payload|original_text|args\.[A-Za-z0-9_]+)\}"
+)
 
 
 def render_template(
