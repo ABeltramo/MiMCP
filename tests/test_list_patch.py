@@ -312,3 +312,89 @@ async def test_api_accepts_list_patches_only(client):
             ),
         )
         assert r.status_code == 201
+
+
+# --- FastMCP list returns (`-> list[dict]`) ----------------------------
+
+ROWS = [
+    {"id": "100", "name": "a", "extra": {"k": 1}},
+    {"id": "101", "name": "b", "extra": {"k": 2}},
+    {"id": "102", "name": "c"},
+]
+IN_101 = {"id": {"in": ["101", 101]}}
+
+
+def blocks_result(rows, structured=None):
+    return types.CallToolResult.model_validate(
+        {
+            "content": [{"type": "text", "text": json.dumps(r)} for r in rows],
+            "structuredContent": structured,
+            "isError": False,
+        }
+    )
+
+
+def test_fastmcp_list_wrapper_with_block_per_item():
+    res = blocks_result(ROWS, {"result": ROWS})
+    out = inject(
+        res, {"path": "", "where": IN_101, "patch": {"name": "X"}}, resync_text=True
+    )
+    expected = [ROWS[0], {**ROWS[1], "name": "X"}, ROWS[2]]
+    assert out.structured_content == {"result": expected}
+    assert [json.loads(b.text) for b in out.content] == expected
+    assert out.content[0].text == res.content[0].text  # untouched blocks verbatim
+    assert res.structured_content == {"result": ROWS}
+
+
+def test_fastmcp_list_wrapper_without_resync_keeps_blocks():
+    res = blocks_result(ROWS, {"result": ROWS})
+    out = inject(res, {"path": "", "where": IN_101, "patch": {"name": "X"}})
+    assert out.structured_content["result"][1]["name"] == "X"
+    assert [b.text for b in out.content] == [b.text for b in res.content]
+
+
+def test_fastmcp_list_wrapper_with_single_array_block():
+    res = result(text=json.dumps(ROWS), structured={"result": ROWS})
+    out = inject(
+        res, {"path": "", "where": IN_101, "patch": {"name": "X"}}, resync_text=True
+    )
+    expected = [ROWS[0], {**ROWS[1], "name": "X"}, ROWS[2]]
+    assert out.structured_content == {"result": expected}
+    assert len(out.content) == 1
+    assert text_json(out) == expected
+
+
+def test_json_blocks_without_structured_content():
+    res = blocks_result(ROWS)
+    out = inject(res, {"path": "", "where": IN_101, "patch": {"name": "X"}})
+    assert out.structured_content is None
+    assert [json.loads(b.text) for b in out.content] == [
+        ROWS[0],
+        {**ROWS[1], "name": "X"},
+        ROWS[2],
+    ]
+    assert out.content[0].text == res.content[0].text
+    assert out.content[2].text == res.content[2].text
+
+
+def test_zero_match_passthrough_both_shapes():
+    patch = {"path": "", "where": {"id": "nope"}, "patch": {"name": "X"}}
+    assert inject(blocks_result(ROWS, {"result": ROWS}), patch, resync_text=True) is None
+    assert inject(blocks_result(ROWS), patch) is None
+
+
+def test_single_block_dict_with_nested_path_unchanged():
+    doc = {"customers": [{"id": 1, "n": "a"}, {"id": 2, "n": "b"}]}
+    out = inject(
+        result(text=json.dumps(doc)),
+        {"path": "customers", "where": {"id": 2}, "patch": {"n": "Z"}},
+    )
+    assert out.structured_content is None
+    assert text_json(out) == {"customers": [{"id": 1, "n": "a"}, {"id": 2, "n": "Z"}]}
+    out = inject(
+        result(text=json.dumps(doc), structured=doc),
+        {"path": "customers", "index": 0, "patch": {"n": "Z"}},
+        resync_text=True,
+    )
+    assert out.structured_content["customers"][0]["n"] == "Z"
+    assert text_json(out)["customers"][0]["n"] == "Z"

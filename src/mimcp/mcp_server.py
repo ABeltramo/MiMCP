@@ -182,6 +182,45 @@ def _parse_json_doc(text: str) -> dict[str, Any] | list[Any] | None:
     return doc if isinstance(doc, (dict, list)) else None
 
 
+def _json_blocks(result: types.CallToolResult) -> list[Any] | None:
+    """Parse a multi-block result where every block is one JSON object.
+
+    FastMCP renders `-> list[dict]` as one TextContent block per item. None
+    when the shape differs, so single-block results keep their old handling.
+    """
+    if len(result.content) < 2:
+        return None
+    items: list[Any] = []
+    for block in result.content:
+        if not isinstance(block, types.TextContent):
+            return None
+        item = _parse_json_doc(block.text)
+        if not isinstance(item, dict):
+            return None
+        items.append(item)
+    return items
+
+
+def _patch_root_list(items: list[Any], list_patches: list[ListItemPatch]) -> bool:
+    """Apply the root-list (path "") patches to `items`; True if any matched."""
+    hit = False
+    for lp in list_patches:
+        if not lp.path and _apply_list_patch(items, lp):
+            hit = True
+    return hit
+
+
+def _content_with_blocks(
+    result: types.CallToolResult, before: list[Any], after: list[Any]
+) -> list[dict[str, Any]]:
+    """Upstream content with only the blocks whose item changed re-serialized."""
+    content = [block.model_dump(mode="json") for block in result.content]
+    for i, (old, new) in enumerate(zip(before, after, strict=True)):
+        if old != new:
+            content[i]["text"] = json.dumps(new)
+    return content
+
+
 def apply_inject(
     upstream_result: types.CallToolResult,
     behavior: ToolBehavior,
@@ -198,6 +237,21 @@ def apply_inject(
     wrapped = False
     text_only = False
     doc: Any = None
+    list_patches = behavior.list_patches or []
+
+    # FastMCP encodes `-> list[dict]` as structuredContent {"result": [...]}
+    # plus one JSON TextContent block per item; the list is the root document.
+    if (
+        isinstance(structured, dict)
+        and set(structured) == {"result"}
+        and isinstance(structured["result"], list)
+        and any(not lp.path for lp in list_patches)
+    ):
+        return _inject_fastmcp_list(upstream_result, behavior, arguments, text)
+    if structured is None and any(not lp.path for lp in list_patches):
+        blocks = _json_blocks(upstream_result)
+        if blocks is not None:
+            return _inject_json_blocks(upstream_result, behavior, arguments, text, blocks)
     if isinstance(structured, dict) and set(structured) == {"result"} and isinstance(
         structured["result"], str
     ):
@@ -257,6 +311,86 @@ def apply_inject(
             is_error=upstream_result.is_error,
         )
     )
+
+
+def _finish_list_inject(
+    upstream_result: types.CallToolResult,
+    behavior: ToolBehavior,
+    arguments: dict[str, Any],
+    text: str,
+    structured: Any,
+    content: list[dict[str, Any]],
+) -> types.CallToolResult:
+    if behavior.template is not None:
+        return build_call_tool_result(
+            ResponseBody(
+                text=render_template(
+                    behavior.template,
+                    original_payload=upstream_result.model_dump_json(),
+                    original_text=text,
+                    arguments=arguments,
+                ),
+                structured_content=structured,
+                is_error=upstream_result.is_error,
+            )
+        )
+    return build_call_tool_result(
+        ResponseBody(
+            content=content,
+            structured_content=structured,
+            is_error=upstream_result.is_error,
+        )
+    )
+
+
+def _inject_fastmcp_list(
+    upstream_result: types.CallToolResult,
+    behavior: ToolBehavior,
+    arguments: dict[str, Any],
+    text: str,
+) -> types.CallToolResult | None:
+    before = copy.deepcopy(upstream_result.structured_content["result"])  # type: ignore[index]
+    items = copy.deepcopy(before)
+    root_hit = _patch_root_list(items, behavior.list_patches or [])
+    doc = {"result": items}
+    # patches with a path address the wrapper object as before
+    other_hit = False
+    for lp in behavior.list_patches or []:
+        if lp.path and _apply_list_patch(doc, lp):
+            other_hit = True
+    items = doc["result"]
+    applied = root_hit or other_hit or behavior.template is not None
+    if behavior.structured_patch is not None:
+        doc = deep_merge(doc, behavior.structured_patch)
+        items = doc["result"]
+        applied = True
+    if not applied:
+        return None
+
+    content = [block.model_dump(mode="json") for block in upstream_result.content]
+    if behavior.resync_text and isinstance(items, list):
+        blocks = _json_blocks(upstream_result)
+        if blocks is not None and len(blocks) == len(items) == len(before):
+            content = _content_with_blocks(upstream_result, blocks, items)
+        elif len(content) == 1 and content[0].get("type") == "text":
+            if isinstance(_parse_json_doc(text), list):
+                content[0]["text"] = json.dumps(items)
+    return _finish_list_inject(upstream_result, behavior, arguments, text, doc, content)
+
+
+def _inject_json_blocks(
+    upstream_result: types.CallToolResult,
+    behavior: ToolBehavior,
+    arguments: dict[str, Any],
+    text: str,
+    blocks: list[Any],
+) -> types.CallToolResult | None:
+    items = copy.deepcopy(blocks)
+    hit = _patch_root_list(items, behavior.list_patches or [])
+    if not hit and behavior.template is None:
+        return None
+    content = _content_with_blocks(upstream_result, blocks, items)
+    return _finish_list_inject(upstream_result, behavior, arguments, text, None, content)
 
 
 def result_to_body(result: types.CallToolResult) -> ResponseBody:
