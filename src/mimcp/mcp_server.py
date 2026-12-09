@@ -305,6 +305,12 @@ def merge_tools(
                 description=description,
                 input_schema=schema,
                 output_schema=output_schema,
+                # Clients that pin tool digests (e.g. Chatwoot Captain) hash
+                # these too, so dropping them flags the tool as changed.
+                annotations=upstream.annotations if upstream else None,
+                execution=upstream.execution if upstream else None,
+                icons=upstream.icons if upstream else None,
+                meta=upstream.meta if upstream else None,
             )
         )
     return merged
